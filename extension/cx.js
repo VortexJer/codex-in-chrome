@@ -403,22 +403,29 @@
     const b = rectOf(el); return { x: b.left, y: b.top, w: b.width, h: b.height };
   }
 
-  // ---- visual feedback: fake cursor, click ripple, typing box, page glow (closed shadow DOM, never intercepts input) ----
-  let fxHost = null, fxRoot = null, fxCur = null, fxLast = null, fxTimer = 0, fxBox = null, fxGlow = null, fxOff = 0;
+  // ---- visual feedback (closed shadow DOM, never intercepts input) ----
+  // A rounded turquoise arrowhead (tip = exact click point) with the "Codex" label at its lower right and the same thin
+  // outline the old dot had. On a button/link a soft frame appears around it; a click shrinks the arrow and sends two
+  // rings out of the tip; while typing a thin bar follows the caret. When idle it stays put, semi-transparent.
+  let fxHost = null, fxRoot = null, fxCur = null, fxLast = null, fxTimer = 0, fxGlow = null, fxOff = 0, fxArrive = 0, fxType = null, fxCanvas = null, fxFrame = null, fxBar = null;
+  // arrowhead pointing up-left, tip at (0,0); rounded by the round-joined strokes
+  const FX_ARROW = 'M0 0 L18.3 10.4 Q8 11.5 3.5 20.7 Z';
   const FX_CSS = `
+    :host{--fill:#62b8bd;--stroke:#fff;--ring:#62b8bd}
     #glow{position:fixed;inset:0;opacity:0;transition:opacity .4s;box-shadow:inset 0 0 0 1px rgba(98,184,189,.5),inset 0 0 28px rgba(98,184,189,.12)}
     #glow.on{opacity:1}
     #cur{position:fixed;left:0;top:0;opacity:0;transition:transform var(--d,.3s) cubic-bezier(.22,.8,.25,1),opacity .25s;will-change:transform}
-    #cur{--fill:#62b8bd;--stroke:#fff}
-    #cur svg{display:block;width:19px;height:23px;filter:drop-shadow(0 1px 1px rgba(0,0,0,.22))}
-    #cur path{fill:var(--fill);stroke:var(--stroke);stroke-width:.9;stroke-linejoin:round;transition:fill .18s,stroke .18s}
-    #cur b{position:absolute;left:13px;top:19px;font:500 10px/1 system-ui,Segoe UI,sans-serif;color:#e9f4f5;background:rgba(22,26,30,.78);padding:3px 7px;border-radius:7px;white-space:nowrap;border:1px solid rgba(255,255,255,.14)}
-    #box{position:fixed;opacity:0;border:1.5px solid #62b8bd;border-radius:6px;transition:opacity .15s;pointer-events:none;box-shadow:0 0 0 3px rgba(98,184,189,.14)}
-    #box.on{opacity:1}
-    #box span{position:absolute;left:-1px;top:-20px;font:500 10px/1 system-ui,Segoe UI,sans-serif;color:#e9f4f5;background:rgba(22,26,30,.78);padding:3px 7px;border-radius:6px;white-space:nowrap;border:1px solid rgba(255,255,255,.14)}
-    #box.below span{top:auto;bottom:-20px}
-    .rp{position:fixed;width:30px;height:30px;margin:-15px 0 0 -15px;border:1.5px solid var(--rp,#62b8bd);border-radius:50%;animation:rp .45s ease-out forwards}
-    @keyframes rp{from{transform:scale(.25);opacity:.9}to{transform:scale(1.7);opacity:0}}`;
+    #cur svg{position:absolute;left:-2.3px;top:-2.3px;width:15px;height:auto;overflow:visible;filter:drop-shadow(0 2px 3px rgba(0,0,0,.22));transform-origin:2.3px 2.3px;transition:scale .12s}
+    #cur.press svg{scale:.84}
+    #cur .o{fill:var(--stroke);stroke:var(--stroke);stroke-width:6.8;stroke-linejoin:round;transition:fill .18s,stroke .18s}
+    #cur .f{fill:var(--fill);stroke:var(--fill);stroke-width:2.4;stroke-linejoin:round;transition:fill .18s,stroke .18s}
+    #cur b{position:absolute;left:9px;top:13px;font:500 8px/1 system-ui,Segoe UI,sans-serif;color:#e9f4f5;background:rgba(22,26,30,.78);padding:2px 5px;border-radius:5px;white-space:nowrap;border:1px solid rgba(255,255,255,.14)}
+    #frame{position:fixed;left:0;top:0;opacity:0;background:color-mix(in srgb,var(--fill) 16%,transparent);box-shadow:0 0 0 1.5px var(--ring);transition:opacity .2s}
+    #frame.on{opacity:1}
+    #bar{position:fixed;left:0;top:0;width:2px;height:20px;border-radius:1px;background:var(--fill);box-shadow:0 0 0 1px var(--stroke);opacity:0;transition:transform .09s linear,opacity .15s}
+    #bar.on{opacity:1}
+    .rg{position:fixed;border-radius:50%;border:1.5px solid var(--rp,#62b8bd);animation:rg .55s ease-out forwards}
+    @keyframes rg{from{transform:scale(.3);opacity:.95}to{transform:scale(1);opacity:0}}`;
   // What is under the pointer? Walk up to the first (mostly) opaque background colour; null if it is an image/gradient.
   function fxBgAt(x, y) {
     let el = document.elementFromPoint(x, y);
@@ -434,16 +441,19 @@
   }
   const fxLum = ([r, g, b]) => { const f = v => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); }; return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b); };
   const FX_TURQ = [98, 184, 189];
-  // white outline, black on light backgrounds; greyish when the cursor colour would vanish into the background
+  // black outline on light backgrounds, white on dark; grey fill when turquoise would vanish into the background.
+  // Samples the tip and the body of the arrow.
   function fxColors(x, y) {
-    // sample the tip, the body and the lower part of the arrow plus the "Codex" label: the cursor covers all of them
-    const pts = [[x + 2, y + 3], [x + 6, y + 12], [x + 11, y + 17], [x + 38, y + 31]];
+    const pts = [[x + 2, y + 2], [x + 5, y + 7], [x + 9, y + 6], [x + 3, y + 11]];
     const bgs = pts.map(([px, py]) => fxBgAt(px, py)).filter(Boolean);
-    if (!bgs.length) return { stroke: '#fff', fill: '#62b8bd' };
+    if (!bgs.length) return { stroke: '#fff', fill: '#62b8bd', ring: '#62b8bd' };
     const lum = bgs.reduce((t, c) => t + fxLum(c), 0) / bgs.length;
-    const near = c => Math.hypot(c[0] - FX_TURQ[0], c[1] - FX_TURQ[1], c[2] - FX_TURQ[2]) < 80;
-    const grey = bgs.some(near);
-    return { stroke: lum > 0.45 ? '#111' : '#fff', fill: grey ? '#9aa1a6' : '#62b8bd' };
+    const grey = bgs.some(c => Math.hypot(c[0] - FX_TURQ[0], c[1] - FX_TURQ[1], c[2] - FX_TURQ[2]) < 80);
+    const stroke = lum > 0.45 ? '#111' : '#fff';
+    return { stroke, fill: grey ? '#9aa1a6' : '#62b8bd', ring: grey ? stroke : '#62b8bd' };
+  }
+  function fxPaint(col) {
+    fxHost.style.setProperty('--stroke', col.stroke); fxHost.style.setProperty('--fill', col.fill); fxHost.style.setProperty('--ring', col.ring);
   }
   function fxInit() {
     if (window !== window.top) return false;
@@ -451,39 +461,91 @@
     fxHost = document.createElement('div');
     fxHost.style.cssText = 'all:initial;position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
     fxRoot = fxHost.attachShadow({ mode: 'closed' });
-    fxRoot.innerHTML = '<style>' + FX_CSS + '</style><div id="glow"></div><div id="box"><span>✎ escribiendo…</span></div>' +
-      '<div id="cur"><svg viewBox="0 0 22 26"><path d="M2 1 L2 20 L7 15.5 L10.6 23.5 L13.6 22.2 L10 14.4 L16.5 14 Z"/></svg><b>Codex</b></div>';
-    fxGlow = fxRoot.getElementById('glow'); fxBox = fxRoot.getElementById('box'); fxCur = fxRoot.getElementById('cur');
+    fxRoot.innerHTML = '<style>' + FX_CSS + '</style><div id="glow"></div><div id="frame"></div><div id="bar"></div>' +
+      '<div id="cur"><svg viewBox="-4 -4 26 28"><path class="o" d="' + FX_ARROW + '"/><path class="f" d="' + FX_ARROW + '"/></svg><b>Codex</b></div>';
+    fxGlow = fxRoot.getElementById('glow'); fxCur = fxRoot.getElementById('cur'); fxFrame = fxRoot.getElementById('frame'); fxBar = fxRoot.getElementById('bar');
     document.documentElement.appendChild(fxHost);
     return true;
   }
-  function fxArm() { clearTimeout(fxTimer); fxTimer = setTimeout(() => { if (fxCur) fxCur.style.opacity = '0'; fxLast = null; }, 3500); }
+  const fxAt = (x, y) => { fxCur.style.transform = 'translate(' + x + 'px,' + y + 'px)'; };
+  const fxUnsnap = () => { if (fxFrame) fxFrame.classList.remove('on'); };
+  // landed on a clickable thing: a soft frame around it (visual only, the real click stays at x,y)
+  const FX_SNAP = 'a[href],button,summary,select,label,[role=button],[role=link],[role=tab],[role=menuitem],[role=option],[role=checkbox],[role=radio],[role=switch],input[type=button],input[type=submit],input[type=reset],input[type=checkbox],input[type=radio]';
+  function fxSnap(x, y) {
+    const hit = document.elementFromPoint(x, y), t = hit && hit.closest && hit.closest(FX_SNAP);
+    if (!t) return;
+    const r = t.getBoundingClientRect();
+    if (r.width < 4 || r.height < 4 || r.width > 360 || r.height > 90) return;
+    const p = 4, h = r.height + 2 * p;
+    const rad = Math.min(h / 2, (parseFloat(getComputedStyle(t).borderTopLeftRadius) || 6) + p - 1);
+    Object.assign(fxFrame.style, { width: r.width + 2 * p + 'px', height: h + 'px', borderRadius: rad + 'px', transform: 'translate(' + (r.left - p) + 'px,' + (r.top - p) + 'px)' });
+    fxFrame.classList.add('on');
+  }
+  // where is the caret of the field being typed into?
+  function fxCaret(el) {
+    const rc = el.getBoundingClientRect(), cs = getComputedStyle(el);
+    if (el.tagName === 'INPUT') {
+      fxCanvas = fxCanvas || document.createElement('canvas');
+      const g = fxCanvas.getContext('2d'); g.font = cs.font;
+      const pad = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.borderLeftWidth) || 0);
+      const txt = el.type === 'password' ? '•'.repeat(el.value.length) : el.value;
+      const w = g.measureText(txt).width - el.scrollLeft;
+      return { x: rc.left + pad + Math.max(0, Math.min(w, rc.width - 2 * pad)) + 1, y: rc.top + rc.height / 2 };
+    }
+    const s = window.getSelection && window.getSelection();
+    if (s && s.rangeCount && el.contains(s.anchorNode)) {
+      const q = s.getRangeAt(0).getClientRects(), b = q[q.length - 1];
+      if (b && b.height) return { x: b.right + 1, y: b.top + b.height / 2 };
+    }
+    return fxLast ? { x: fxLast.x, y: fxLast.y } : { x: rc.left + 8, y: rc.top + rc.height / 2 };
+  }
+  function fxBeam() {
+    if (!fxType || !fxBar) return;
+    const c = fxCaret(fxType);
+    fxBar.style.transform = 'translate(' + (c.x - 1) + 'px,' + (c.y - 10) + 'px)';
+  }
+  function fxTypeEnd() {
+    if (fxType) { fxType.removeEventListener('input', fxBeam); fxType = null; }
+    if (fxBar) fxBar.classList.remove('on');
+  }
+  const fxIdle = () => { if (!fxCur) return; fxTypeEnd(); fxUnsnap(); fxCur.style.opacity = '.45'; };
+  function fxArm() { clearTimeout(fxTimer); fxTimer = setTimeout(fxIdle, 3500); }
   function fx(kind, a, b) {
     if (!fxInit()) return 0;
     if (kind === 'move') {
       const from = fxLast || { x: a - 90, y: b - 70 };
       const d = Math.max(70, Math.min(170, Math.round(Math.hypot(a - from.x, b - from.y) * 0.28)));
-      if (!fxLast) { fxCur.style.transition = 'none'; fxCur.style.transform = 'translate(' + (from.x - 2) + 'px,' + (from.y - 1) + 'px)'; fxCur.getBoundingClientRect(); fxCur.style.transition = ''; }
+      clearTimeout(fxArrive); clearTimeout(fxOff); fxTypeEnd(); fxUnsnap();
+      if (!fxLast) { fxCur.style.transition = 'none'; fxAt(from.x, from.y); fxCur.getBoundingClientRect(); fxCur.style.transition = ''; }
       fxCur.style.setProperty('--d', d + 'ms'); fxCur.style.opacity = '1';
-      fxCur.style.transform = 'translate(' + (a - 2) + 'px,' + (b - 1) + 'px)';
-      const col = fxColors(a, b);
-      fxCur.style.setProperty('--stroke', col.stroke); fxCur.style.setProperty('--fill', col.fill);
-      fxLast = { x: a, y: b, fill: col.fill }; fxArm(); return d;
+      fxAt(a, b);
+      const col = fxColors(a, b); fxPaint(col);
+      fxLast = { x: a, y: b, fill: col.fill };
+      fxArrive = setTimeout(() => { if (!fxType) fxSnap(a, b); }, d + 40);
+      fxArm(); return d;
     }
     if (kind === 'click') {
       if (!fxLast) return 0;
-      const r = document.createElement('div'); r.className = 'rp'; r.style.left = fxLast.x + 'px'; r.style.top = fxLast.y + 'px'; r.style.setProperty('--rp', fxLast.fill || '#62b8bd');
-      fxRoot.appendChild(r); setTimeout(() => r.remove(), 600); fxArm(); return 1;
+      fxCur.classList.add('press'); setTimeout(() => fxCur && fxCur.classList.remove('press'), 140);
+      for (const [sz, dl] of [[12, 0], [26, 80]]) {
+        const r = document.createElement('div'); r.className = 'rg';
+        Object.assign(r.style, { left: fxLast.x - sz / 2 + 'px', top: fxLast.y - sz / 2 + 'px', width: sz + 'px', height: sz + 'px', animationDelay: dl + 'ms' });
+        r.style.setProperty('--rp', fxLast.fill === '#9aa1a6' ? getComputedStyle(fxHost).getPropertyValue('--stroke') : '#62b8bd');
+        fxRoot.appendChild(r); setTimeout(() => r.remove(), 750);
+      }
+      fxArm(); return 1;
     }
     if (kind === 'typeon') {
       const el = get(a); if (!el) return 0;
-      const rc = rectOf(el);
-      fxBox.style.left = rc.left - 3 + 'px'; fxBox.style.top = rc.top - 3 + 'px'; fxBox.style.width = rc.width + 2 + 'px'; fxBox.style.height = rc.height + 2 + 'px';
-      fxBox.classList.toggle('below', rc.top < 30); fxBox.classList.add('on'); clearTimeout(fxOff); fxArm(); return 1;
+      clearTimeout(fxArrive); clearTimeout(fxOff); fxTypeEnd(); fxUnsnap();
+      fxCur.style.opacity = '1';
+      fxType = el; el.addEventListener('input', fxBeam);
+      fxBar.style.transition = 'none'; fxBeam(); fxBar.getBoundingClientRect(); fxBar.style.transition = '';
+      fxBar.classList.add('on'); fxArm(); return 1;
     }
-    if (kind === 'typeoff') { clearTimeout(fxOff); fxOff = setTimeout(() => fxBox.classList.remove('on'), 700); return 1; }
+    if (kind === 'typeoff') { clearTimeout(fxOff); fxOff = setTimeout(fxTypeEnd, 700); fxArm(); return 1; }
     if (kind === 'glow') { fxGlow.classList.toggle('on', !!a); return 1; }
-    if (kind === 'hide') { fxGlow.classList.remove('on'); fxBox.classList.remove('on'); clearTimeout(fxTimer); fxTimer = setTimeout(() => { if (fxCur) fxCur.style.opacity = '0'; fxLast = null; }, 2600); return 1; }
+    if (kind === 'hide') { fxGlow.classList.remove('on'); fxTypeEnd(); clearTimeout(fxTimer); fxTimer = setTimeout(fxIdle, 2600); return 1; }
     return 0;
   }
 

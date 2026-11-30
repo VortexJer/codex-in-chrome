@@ -55,6 +55,8 @@ const ready = (async () => {
     const s = await chrome.storage.session.get(['ctl', 'cur', 'groupId', 'paused', 'codexWin']);
     ctl = new Set(s.ctl || []); cur = s.cur ?? null; groupId = s.groupId ?? null; codexWin = s.codexWin ?? null; paused = !!s.paused;
   } catch {}
+  // after a restart/reload: take back the existing Codex group and its tabs, and keep working on its last tab
+  try { const g = await liveGroup(); if (g && cur == null) { const ts = await chrome.tabs.query({ groupId: g.id }); if (ts.length) cur = ts[ts.length - 1].id; save(); } } catch {}
   badge();
 })();
 const save = () => chrome.storage.session.set({ ctl: [...ctl], cur, groupId, paused, codexWin }).catch(() => {});
@@ -175,34 +177,58 @@ const T = text => ({ content: [{ type: 'text', text }] });
 const short = u => cut((u || '').replace(/^https?:\/\/(www\.)?/, ''), 80);
 const pref = s => { const m = /^(?:f(\d+))?(e\d+)$/.exec((s || '').trim()); return m ? { frame: +(m[1] || 0), ref: m[2] } : null; };
 
-async function addToGroup(tabId) {
-  try {
-    // Never call tabs.group() without a windowId: it would create the group in the user's current window and MOVE the tab there.
-    const t = await chrome.tabs.get(tabId);
-    if (groupId != null) {
-      const g = await chrome.tabGroups.get(groupId).catch(() => null);
-      if (g && g.windowId === t.windowId) { await chrome.tabs.group({ tabIds: [tabId], groupId }); return; }
-      groupId = null;
-    }
-    groupId = await chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId: t.windowId } });
-    await chrome.tabGroups.update(groupId, { title: 'Codex', color: 'cyan' });
-  } catch {}
+// ONE Codex group: reuse the live one, or adopt an existing "Codex" group (state is lost when Chrome restarts or the
+// extension reloads) before ever creating a new one. Its tabs become controlled again.
+const GROUP_TITLE = /^(?:⏳ |✓ |⚠ )?Codex$/;
+async function liveGroup() {
+  if (groupId != null) {
+    const g = await chrome.tabGroups.get(groupId).catch(() => null);
+    if (g) return g;
+    groupId = null;
+  }
+  const all = (await chrome.tabGroups.query({}).catch(() => [])).filter(g => GROUP_TITLE.test(g.title || ''));
+  if (!all.length) return null;
+  let win = null; try { win = (await chrome.windows.getLastFocused({ windowTypes: ['normal'] })).id; } catch {}
+  const g = all.find(x => x.windowId === win) || all[0];
+  groupId = g.id;
+  for (const t of await chrome.tabs.query({ groupId: g.id }).catch(() => [])) ctl.add(t.id);
+  save();
+  return g;
+}
+let groupLock = Promise.resolve(); // two calls opening tabs at the same time must not create two groups
+function addToGroup(tabId) {
+  const run = groupLock.then(async () => {
+    try {
+      // Never call tabs.group() without a windowId: it would create the group in the user's current window and MOVE the tab there.
+      const t = await chrome.tabs.get(tabId);
+      const g = await liveGroup();
+      if (g && g.windowId === t.windowId) { await chrome.tabs.group({ tabIds: [tabId], groupId: g.id }); return; }
+      if (g) return; // adopted user tab in another window: leave it where it is rather than start a second group
+      groupId = await chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId: t.windowId } });
+      await chrome.tabGroups.update(groupId, { title: 'Codex', color: 'cyan' });
+    } catch {}
+  });
+  groupLock = run;
+  return run;
 }
 // Group title shows what Codex is doing: ⏳ working, ✓ finished, ⚠ last call failed.
 let busy = 0;
 async function groupState(s) {
   if (groupId == null) return;
   try { await chrome.tabGroups.update(groupId, { title: (s === 'work' ? '⏳ ' : s === 'done' ? '✓ ' : s === 'err' ? '⚠ ' : '') + 'Codex', color: 'cyan' }); }
-  catch { groupId = null; }
+  catch { if (!(await chrome.tabGroups.get(groupId).catch(() => null))) groupId = null; }
 }
 
 async function newTab(url) {
-  // Work in the window the user is using right now, as a background tab inside the Codex group.
-  // The tab is never activated, so the user's own tab and focus are untouched.
+  // Open a background tab inside the existing Codex group (in that group's window); with no group yet, in the window
+  // the user is using right now. The tab is never activated, so the user's own tab and focus are untouched.
   let t = null;
   try {
-    const win = await chrome.windows.getLastFocused({ windowTypes: ['normal'] });
-    if (win && win.id != null) t = await chrome.tabs.create({ windowId: win.id, url: url || 'about:blank', active: false });
+    await groupLock;
+    const g = await liveGroup();
+    let winId = g ? g.windowId : null;
+    if (winId == null) { const win = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }); winId = win && win.id; }
+    if (winId != null) t = await chrome.tabs.create({ windowId: winId, url: url || 'about:blank', active: false });
   } catch {}
   if (!t) { // no Chrome window at all: open one, minimized
     const w = await chrome.windows.create({ url: url || 'about:blank', focused: false, state: 'minimized' });
@@ -433,10 +459,10 @@ async function sendCapped(tabId, cmds, capMs = 900, expect = null, retried = fal
   }
 }
 // Type in a few chunks with tiny gaps (visible typing, ~100 ms) and make sure every chunk reached the page.
-async function typeChunks(tabId, text, size) {
+async function typeChunks(tabId, text, size, gap = 8) {
   await requireTab(tabId);
   const base = await armInput(tabId); const acks = []; let n = 0;
-  for (let i = 0; i < text.length; i += size) { acks.push(sendRaw(tabId, 'Input.insertText', { text: text.slice(i, i + size) }).then(() => null, e => e)); n++; await sleep(8); }
+  for (let i = 0; i < text.length; i += size) { acks.push(sendRaw(tabId, 'Input.insertText', { text: text.slice(i, i + size) }).then(() => null, e => e)); n++; await sleep(gap); }
   const all = Promise.all(acks), t0 = Date.now(); let r = null;
   while (Date.now() - t0 < 900) {
     const x = await Promise.race([all, sleep(20).then(() => 'tick')]);
@@ -504,8 +530,9 @@ async function step(tabId, raw, ctx) {
         if (r.ro) throw new Error(`${tgt} is read-only`);
         await fxMoveTo(tabId, r.x, r.y); void fx(tabId, 'typeon', p.ref);
       }
-      // type letter by letter when the overlay is on, so the user can watch it (short texts only)
-      if (text.length > 1 && text.length <= 80 && await fxOn()) await typeChunks(tabId, text, Math.max(1, Math.ceil(text.length / 10)));
+      // type at a human pace when the overlay is on (~45 ms per step, at most 20 steps = ~0.9 s);
+      // long texts and multi-line blocks are pasted at once
+      if (text.length > 1 && text.length <= 120 && !text.includes('\n') && await fxOn()) await typeChunks(tabId, text, Math.max(1, Math.ceil(text.length / 20)), 45);
       else await sendCapped(tabId, [['Input.insertText', { text }]], 900, { type: 'input', need: 1 });
       void fx(tabId, 'typeoff');
       await sleep(15); return;
