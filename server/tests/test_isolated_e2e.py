@@ -11,7 +11,7 @@ import urllib.request
 import os
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-from playwright.async_api import async_playwright
+from playwright.async_api import expect, async_playwright
 from test_live import main as run_browser
 from test_support import fixture_dir, tool_failed
 
@@ -48,7 +48,12 @@ async def main():
                             denied=await client.call_tool('tabs',{'action':'list'})
                             assert tool_failed(denied), 'fresh extension denies browser access before UI authorization'
                             await page.locator('#scope').select_option('all'); await page.locator('#mode').select_option('control'); await page.locator('#allow').click()
-                            await page.wait_for_function("document.querySelector('#perm').textContent.includes('read and interact')")
+                            await expect(page.locator('#perm')).to_contain_text('read and interact')
+                            for _ in range(60):              # the extension joins the hub on its own schedule: wait for it, with a limit
+                                ready=await client.call_tool('tabs',{'action':'list'})
+                                if not tool_failed(ready): break
+                                await asyncio.sleep(.5)
+                            assert not tool_failed(ready), 'the authorized extension connects to the hub'
                             async def idle_probe(browser_client, tab):
                                 before=await page.evaluate("chrome.runtime.sendMessage({t:'state'})")
                                 assert before['debugging'] and any(t['id']==tab for t in before['tabs'])
@@ -68,11 +73,11 @@ async def main():
                                 print('IDLE DETACH AND REATTACH VERIFIED',flush=True)
                             await run_browser(server / 'mcp.js','isolated-browser.jpg',idle_probe)
                             await page.locator('#mode').select_option('read'); await page.locator('#allow').click()
-                            await page.wait_for_function("document.querySelector('#perm').textContent.includes('read only')")
+                            await expect(page.locator('#perm')).to_contain_text('read only')
                             denied=await client.call_tool('js',{'code':'document.title'})
                             assert tool_failed(denied), 'read-only mode rejects script execution over real MCP'
                             await page.locator('#stop').click()
-                            await page.wait_for_function("document.querySelector('#perm').textContent === 'No permissions granted'")
+                            await expect(page.locator('#perm')).to_have_text('No permissions granted')
                             denied=await client.call_tool('tabs',{'action':'list'})
                             assert tool_failed(denied), 'revocation takes effect over real MCP'
                     print('ISOLATED E2E VERIFIED')
